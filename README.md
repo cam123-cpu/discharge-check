@@ -63,16 +63,17 @@ pip-audit -r requirements.txt
 | Encrypt sensitive data | Document text and results encrypted at rest (Fernet, key from `DATA_KEY`) |
 | Server-side auth | Every route checks the session server-side; roles enforced on compliance pages and API |
 | Lock record access / block field tampering | `org_id`, `role` and authorship come from the session, never from the form; forms accept only named fields with validation |
-| Secure session cookies | Random token, only a keyed hash stored, `HttpOnly`, `SameSite=Strict`, `Secure` when `FORCE_HTTPS=1`, 8-hour expiry |
+| Secure session cookies | Random token, only a keyed hash stored, `HttpOnly`, `SameSite=Strict`, `Secure` when `FORCE_HTTPS=1`, 8-hour expiry, automatic logoff after 15 idle minutes (`SESSION_IDLE_MINUTES`) |
 | Hash passwords | Argon2id |
-| Rate limit login / bot protection | 5 failures per email and per IP per 15 minutes; hidden honeypot field; login form token; equal timing for unknown emails |
+| Rate limit login / bot protection | Attempts reserved atomically before the password check; after 5 failures per email+IP (20 per email from any IP) each try waits a doubling delay capped at 60 s, so a known user can be slowed but not locked out; hard cap of 30 per IP per 15 minutes; client IP from `X-Forwarded-For` only via `TRUSTED_PROXIES`; hidden honeypot field; login form token; equal timing for unknown emails |
+| Rate limit other writes | Per-user token buckets on Run check (`CHECK_RATE_PER_MINUTE`), uploads and patient creation (`WRITE_RATE_PER_MINUTE`); at most `MODEL_MAX_CONCURRENT` model calls at once, 60 s timeout, one retry |
 | Parameterize queries | All SQL uses placeholders |
 | Validate input / escape output | Server-side validation on every field; Jinja autoescaping; strict CSP with no inline scripts |
-| Restrict file uploads | Extension allow-list, 2 MB cap, UTF-8 text only, no binaries, filename sanitized, SSN pattern refused |
+| Restrict file uploads | Request bodies over 2 MB + 64 KB refused before parsing or auth (also set `client_max_body_size` on the proxy); auth runs before the multipart parse; extension allow-list, UTF-8 text only, no binaries, SSN pattern refused; the stored filename is generated and the original is kept only encrypted |
 | Trim API responses | `/api/compliance/summary` returns aggregates only; no patient labels or text |
 | Security headers / HTTPS | CSP, HSTS, X-Frame-Options, nosniff, Referrer-Policy, Permissions-Policy, `no-store` on pages; HTTP redirects to HTTPS with `FORCE_HTTPS=1` |
 | Scan dependencies | `pip-audit` (clean at time of writing) |
-| HIPAA-style access log | Every record view, upload, delete and check is logged and visible to compliance |
+| HIPAA-style access log | Every record view, patient-list and compliance view, upload, delete and check is logged and visible to compliance. Documents are soft-deleted (only by the uploader or an admin), and results go stale when the record changes |
 
 ## Not done yet
 
