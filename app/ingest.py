@@ -79,6 +79,10 @@ _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
 _PHONE = re.compile(r"\(?\b(\d{3})\)?[-. ]?(\d{3})[-. ]?(\d{4})\b")
 
 
+WARN_EMAIL = "Contains an email address. Confirm it is synthetic."
+WARN_PHONE = "Contains a phone number outside the fictional 555 range. Confirm it is synthetic."
+
+
 def phi_screen(text: str) -> list[str]:
     if _SSN.search(text):
         raise IngestError(
@@ -87,10 +91,10 @@ def phi_screen(text: str) -> list[str]:
         )
     warnings = []
     if _EMAIL.search(text):
-        warnings.append("Contains an email address. Confirm it is synthetic.")
+        warnings.append(WARN_EMAIL)
     phones = [m for m in _PHONE.finditer(text) if m.group(2) != "555"]
     if phones:
-        warnings.append("Contains a phone number outside the fictional 555 range. Confirm it is synthetic.")
+        warnings.append(WARN_PHONE)
     return warnings
 
 
@@ -123,7 +127,7 @@ def _cc_text(cc) -> str:
         return ""
     if cc.get("text"):
         return str(cc["text"])
-    codings = cc.get("coding") or []
+    codings = _list(cc.get("coding"))
     return ", ".join(str(c.get("display", "")) for c in codings if isinstance(c, dict) and c.get("display"))
 
 
@@ -139,13 +143,21 @@ def _attachment_text(att: dict) -> str:
         return ""
 
 
+def _list(x) -> list:
+    return x if isinstance(x, list) else []
+
+
+def _dict(x) -> dict:
+    return x if isinstance(x, dict) else {}
+
+
 def fhir_to_text(obj) -> tuple[str, str]:
     """Flatten a FHIR Bundle (or DocumentReference) into sectioned text.
     Patient names, addresses and identifiers are never copied."""
     if not isinstance(obj, dict) or obj.get("resourceType") not in ("Bundle", "DocumentReference"):
         raise IngestError("JSON files must be a FHIR R4 Bundle or DocumentReference.")
     resources = (
-        [e.get("resource") for e in obj.get("entry", []) if isinstance(e, dict)]
+        [e.get("resource") for e in _list(obj.get("entry")) if isinstance(e, dict)]
         if obj["resourceType"] == "Bundle"
         else [obj]
     )
@@ -162,21 +174,21 @@ def fhir_to_text(obj) -> tuple[str, str]:
     for r in resources:
         rt = r.get("resourceType")
         if rt == "Encounter":
-            hosp = r.get("hospitalization") or {}
+            hosp = _dict(r.get("hospitalization"))
             add("Discharge Disposition", _cc_text(hosp.get("dischargeDisposition")))
-            period = r.get("period") or {}
+            period = _dict(r.get("period"))
             add("Admission Date", str(period.get("start", ""))[:10])
             add("Discharge Date", str(period.get("end", ""))[:10])
-            for reason in r.get("reasonCode", []) or []:
+            for reason in _list(r.get("reasonCode")):
                 add("Reason for Admission", _cc_text(reason))
         elif rt == "Condition":
-            cats = " ".join(_cc_text(c).lower() for c in r.get("category", []) or [])
+            cats = " ".join(_cc_text(c).lower() for c in _list(r.get("category")))
             label = "Discharge Diagnosis" if "encounter" in cats or not cats else "Past Medical History"
             add(label, "- " + _cc_text(r.get("code")))
         elif rt == "MedicationRequest":
             med = _cc_text(r.get("medicationCodeableConcept"))
-            dose = "; ".join(str(d.get("text", "")) for d in r.get("dosageInstruction", []) or [] if isinstance(d, dict))
-            note = " ".join(str(n.get("text", "")) for n in r.get("note", []) or [] if isinstance(n, dict))
+            dose = "; ".join(str(d.get("text", "")) for d in _list(r.get("dosageInstruction")) if isinstance(d, dict))
+            note = " ".join(str(n.get("text", "")) for n in _list(r.get("note")) if isinstance(n, dict))
             status = r.get("status", "")
             line = f"- {med} {dose}".strip()
             if note:
@@ -189,7 +201,7 @@ def fhir_to_text(obj) -> tuple[str, str]:
             add("Allergies", _cc_text(r.get("code")))
         elif rt in ("Appointment", "ServiceRequest") and r.get("status") not in ("cancelled", "revoked"):
             desc = r.get("description") or _cc_text(r.get("code")) or "Follow-up"
-            when = str(r.get("start") or (r.get("occurrencePeriod") or {}).get("start") or "")[:10]
+            when = str(r.get("start") or _dict(r.get("occurrencePeriod")).get("start") or "")[:10]
             add("Followup Instructions", f"- {desc} {when}".strip())
         elif rt == "DiagnosticReport":
             name = _cc_text(r.get("code"))
@@ -198,11 +210,11 @@ def fhir_to_text(obj) -> tuple[str, str]:
         elif rt == "Goal":
             add("Goals of Care", _cc_text(r.get("description")))
         elif rt == "DocumentReference":
-            for c in r.get("content", []) or []:
-                t = _attachment_text((c or {}).get("attachment"))
+            for c in _list(r.get("content")):
+                t = _attachment_text(_dict(c).get("attachment"))
                 if t:
                     narrative.append(t)
-            for a in r.get("author", []) or []:
+            for a in _list(r.get("author")):
                 if isinstance(a, dict) and a.get("display") and not author:
                     author = str(a["display"])[:80]
 
@@ -213,7 +225,9 @@ def fhir_to_text(obj) -> tuple[str, str]:
     return text, author
 
 
-_AUTHOR = re.compile(r"^\s*(?:Attending|Author|Signed by|Electronically signed by)\s*:\s*(.+)$", re.I | re.M)
+# [ \t]* rather than \s*: with re.M, \s* also matches newlines, which made a
+# file of blank lines take quadratic time (minutes for a 200k-char upload).
+_AUTHOR = re.compile(r"^[ \t]*(?:Attending|Author|Signed by|Electronically signed by)[ \t]*:[ \t]*(.+)$", re.I | re.M)
 
 
 def parse_upload(raw: bytes, filename: str, kind: str, max_bytes: int) -> ParsedDocument:
@@ -224,9 +238,14 @@ def parse_upload(raw: bytes, filename: str, kind: str, max_bytes: int) -> Parsed
     if name.lower().endswith(".json"):
         try:
             obj = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:  # bad JSON, >4300-digit ints, deep nesting
             raise IngestError("The JSON file could not be parsed.") from exc
-        text, author = fhir_to_text(obj)
+        try:
+            text, author = fhir_to_text(obj)
+        except IngestError:
+            raise
+        except (ValueError, RecursionError, TypeError, AttributeError) as exc:
+            raise IngestError("The FHIR file has an unexpected structure.") from exc
     warnings = phi_screen(text)
     if not author:
         m = _AUTHOR.search(text)
