@@ -83,7 +83,13 @@ _TIMEFRAME = re.compile(
 )
 _DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b")
 _TIME = re.compile(r"\b([01]?\d|2[0-3]):[0-5]\d\b")
-_SIGNED = re.compile(r"^[^\n]*\b(electronically signed|signed by|e-signed|authenticated by|attestation)\b[^\n]*$", re.I | re.M)
+# A signature line must name a clinician who can authenticate the summary
+# (42 CFR 482.24(c)(1)): "Electronically signed by <name>, MD on <date> <time>".
+# A bare "signed by" or "attestation" line (consents, case-manager notes,
+# "attestation pending") is not a signature.
+_SIGN_VERB = re.compile(r"\b(electronically signed|e-signed|authenticated)[ \t]+by\b", re.I)
+_SIGNER_CRED = re.compile(r"\b(M\.?D|D\.?O|N\.?P|P\.?A(-C)?)\b")  # case-sensitive: "do" is not "DO"
+_UNSIGNED = re.compile(r"\b(not|un)[ -]?signed\b|\b(pending|awaiting|to be signed|unsigned)\b", re.I)
 _DISCHARGE_DATE = re.compile(r"\bdischarge date\s*:\s*(\S+)", re.I)
 
 
@@ -118,6 +124,18 @@ def is_post_acute(docs: list[Doc], disposition_hint: str = "") -> bool:
     return False
 
 
+def signature_line(text: str) -> str | None:
+    """The first line that is a clinician's signature, or None."""
+    for line in text.split("\n"):
+        m = _SIGN_VERB.search(line)
+        if not m or not _SIGNER_CRED.search(line, m.end()):
+            continue
+        if _UNSIGNED.search(line) or _NEGATED.search(line):
+            continue
+        return line
+    return None
+
+
 def discharge_date(docs: list[Doc], hint: str = "") -> date | None:
     if hint:
         d = parse_date(hint)
@@ -132,7 +150,7 @@ def discharge_date(docs: list[Doc], hint: str = "") -> date | None:
     return None
 
 
-_MED_LINE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s*([A-Za-z][A-Za-z-]{2,})", re.M)
+_MED_LINE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]*([A-Za-z][A-Za-z-]{2,})", re.M)  # [ \t]: \s* with re.M is quadratic on blank lines
 _MED_STOP = {"take", "the", "and", "new", "continue", "stop", "start", "hold", "resume", "none", "medications", "changed", "increase", "decrease"}
 
 
@@ -193,20 +211,24 @@ def _check_generic(rule: Rule, docs: list[Doc]) -> Finding:
     return weak or Finding(rule.id, "fail", note="Not found in the uploaded documents.")
 
 
-def _check_authenticated(rule: Rule, docs: list[Doc]) -> Finding:
+def _check_authenticated(rule: Rule, docs: list[Doc], dc_date: date | None = None) -> Finding:
     summaries = [d for d in docs if d.kind == "discharge_summary"]
     if not summaries:
         return Finding(rule.id, "fail", note="No discharge summary uploaded.")
     for d in summaries:
-        m = _SIGNED.search(d.text)
-        if m:
-            line = m.group(0)
-            has_date, has_time = bool(_DATE.search(line)), bool(_TIME.search(line))
+        line = signature_line(d.text)
+        if line:
+            dm = _DATE.search(line)
+            has_date, has_time = bool(dm), bool(_TIME.search(line))
+            signed = parse_date(dm.group(1)) if dm else None
+            if signed and dc_date and signed < dc_date:
+                return Finding(rule.id, "unclear", _clip(line), d.filename,
+                               f"Signature date is before the discharge on {dc_date.isoformat()}; confirm this signs the discharge summary.")
             if has_date and has_time:
                 return Finding(rule.id, "pass", _clip(line), d.filename)
             missing = " and ".join(x for x, ok in (("date", has_date), ("time", has_time)) if not ok)
             return Finding(rule.id, "fail", _clip(line), d.filename, f"Signature line has no {missing}.")
-    return Finding(rule.id, "fail", source=summaries[0].filename, note="No signature line found; the summary looks unsigned.")
+    return Finding(rule.id, "fail", source=summaries[0].filename, note="No clinician signature line found (expected 'Electronically signed by <name>, MD/DO/NP/PA' with date and time); the summary looks unsigned.")
 
 
 def _check_timeliness(rule: Rule, docs: list[Doc], dc_date: date | None, today: date) -> Finding:
@@ -215,14 +237,17 @@ def _check_timeliness(rule: Rule, docs: list[Doc], dc_date: date | None, today: 
     for d in docs:
         if d.kind != "discharge_summary":
             continue
-        m = _SIGNED.search(d.text)
-        if m:
-            dm = _DATE.search(m.group(0))
+        line = signature_line(d.text)
+        if line:
+            dm = _DATE.search(line)
             signed = parse_date(dm.group(1)) if dm else None
             if signed:
                 days = (signed - dc_date).days
+                if days < 0:
+                    return Finding(rule.id, "unclear", _clip(line), d.filename,
+                                   f"Signature date is {-days} days before the discharge on {dc_date.isoformat()}, so it cannot count as completing the record.")
                 status = "pass" if days <= 30 else "fail"
-                return Finding(rule.id, status, _clip(m.group(0)), d.filename, f"Signed {days} days after discharge on {dc_date.isoformat()}.")
+                return Finding(rule.id, status, _clip(line), d.filename, f"Signed {days} days after discharge on {dc_date.isoformat()}.")
     elapsed = (today - dc_date).days
     if elapsed > 30:
         return Finding(rule.id, "fail", note=f"Unsigned {elapsed} days after discharge; the record is delinquent.")
@@ -259,7 +284,7 @@ def run_pattern_checks(docs: list[Doc], disposition_hint: str = "", discharge_hi
         if rule.post_acute_only and not post_acute:
             out.append(Finding(rule.id, "not_applicable", note="Applies only to home health, SNF, IRF or LTCH referrals."))
         elif rule.id == "authenticated":
-            out.append(_check_authenticated(rule, docs))
+            out.append(_check_authenticated(rule, docs, dc))
         elif rule.id == "timeliness":
             out.append(_check_timeliness(rule, docs, dc, today))
         elif rule.id == "meds_consistent":
