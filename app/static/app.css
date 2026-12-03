@@ -133,3 +133,4 @@ pre.doc { background: var(--sheet); border: 1px solid var(--rule); padding: 1.2r
   .check blockquote, .check .note, .check .fix, .check > .small { margin-left: 0; }
   .who { margin-left: 0; }
 }
+.pager { display: flex; gap: 1rem; align-items: center; margin: 1rem 0; }

@@ -48,5 +48,12 @@
   <thead><tr><th>Patient</th><th>Attending</th><th>Missing</th></tr></thead>
   <tbody>{% for o in s.open %}<tr><td><a href="/patients/{{ o.patient_id }}">{{ o.label }}</a></td><td>{{ o.attending }}</td><td>{{ o.fails | join('; ') }}</td></tr>{% endfor %}</tbody>
 </table>
+{% if s.page > 1 or s.has_next %}
+<nav class="pager" aria-label="Pages">
+  {% if s.page > 1 %}<a href="/compliance?page={{ s.page - 1 }}">Previous</a>{% endif %}
+  <span class="muted">Page {{ s.page }}</span>
+  {% if s.has_next %}<a href="/compliance?page={{ s.page + 1 }}">Next</a>{% endif %}
+</nav>
+{% endif %}
 {% else %}<p class="muted">None.</p>{% endif %}
 {% endblock %}
