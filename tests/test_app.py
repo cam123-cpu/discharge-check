@@ -121,7 +121,7 @@ def test_model_pass_without_real_quote_is_downgraded():
                                medication_changes=empty, follow_up=empty, pending_items=empty, readmission_risk_factors=empty,
                                handoff_notes_for_pcp=[llm.BriefItem(text="made up", source_quote="this text is not in the record")]),
         compliance=[
-            llm.RuleResult(rule_id="final_diagnosis", status="pass", evidence_quote="- Pneumonia", document_index=0, explanation="ok"),
+            llm.RuleResult(rule_id="final_diagnosis", status="pass", evidence_quote="Discharge Diagnosis:\n- Pneumonia", document_index=0, explanation="ok"),
             llm.RuleResult(rule_id="goals_of_care", status="pass", evidence_quote="Patient wishes hospice", document_index=0, explanation="invented"),
         ],
     )
