@@ -65,11 +65,16 @@ Copy quotes exactly, character for character, no paraphrase and no ellipses. Kee
 Then write a brief a busy clinician can read in 30 seconds. Every list item needs a verbatim source_quote. Omit an item rather than guess."""
 
 
+_DOC_TAG = re.compile(r"<\s*/?\s*document\b", re.I)
+
+
 def _render_docs(docs: list[Doc]) -> str:
     parts = []
     for d in docs:
         kind = DOC_KINDS.get(d.kind, d.kind)
-        body = d.text.replace("</document>", "</ document>")
+        # Neutralize anything that could open or close our delimiter, in any
+        # case or spacing ("</DOCUMENT >", "< /document>", "<document ...").
+        body = _DOC_TAG.sub(lambda m: "&lt;" + m.group(0)[1:], d.text)
         parts.append(f'<document index="{d.index}" kind="{kind}" filename="{d.filename}">\n{body}\n</document>')
     return "\n\n".join(parts)
 
@@ -92,12 +97,31 @@ def _norm(s: str) -> str:
     return _WS.sub(" ", s).strip().lower().strip("\"'")
 
 
-def quote_found(quote: str, docs: list[Doc], index: int | None = None) -> bool:
+MIN_EVIDENCE_CHARS = 20
+# Rules with no section names or patterns still need some anchor word.
+_EXTRA_KEYWORDS = {"meds_consistent": [r"\b(medications?|mg|tablets?|doses?)\b"]}
+
+
+def quote_found(quote: str, docs: list[Doc], index: int | None = None, min_chars: int = 4) -> bool:
     q = _norm(quote)
-    if len(q) < 4:
+    if len(q) < min_chars:
         return False
     pool = [d for d in docs if index is None or d.index == index] or docs
     return any(q in _norm(d.text) for d in pool)
+
+
+def quote_mentions_rule(rule_id: str, quote: str) -> bool:
+    """A pass must quote text about the rule: a section name or one of the
+    rule's own patterns, not just any span that happens to exist."""
+    rule = RULES_BY_ID[rule_id]
+    q = _norm(quote)
+    if any(sec in q for sec in rule.sections):
+        return True
+    return any(re.search(p, quote, re.I) for p in list(rule.patterns) + _EXTRA_KEYWORDS.get(rule_id, []))
+
+
+def evidence_ok(rule_id: str, quote: str, docs: list[Doc], index: int | None) -> bool:
+    return quote_found(quote, docs, index, MIN_EVIDENCE_CHARS) and quote_mentions_rule(rule_id, quote)
 
 
 def review(client: anthropic.Anthropic, model: str, docs: list[Doc], post_acute: bool) -> tuple[dict, dict[str, Finding]]:
@@ -139,9 +163,10 @@ def review(client: anthropic.Anthropic, model: str, docs: list[Doc], post_acute:
         status, note = r.status, r.explanation[:400]
         idx = r.document_index if r.document_index >= 0 else None
         src = next((d.filename for d in docs if d.index == idx), "")
-        if status == "pass" and not quote_found(r.evidence_quote, docs, idx):
+        if status == "pass" and not evidence_ok(r.rule_id, r.evidence_quote, docs, idx):
             status = "unclear"
-            note = "The model's evidence could not be found word for word in the record, so this needs a human check. " + note
+            note = ("The model's evidence was not a verbatim quote of at least 20 characters about this rule, "
+                    "so this needs a human check. " + note)
         findings[r.rule_id] = Finding(r.rule_id, status, r.evidence_quote[:300], src, note, engine="model")
 
     def items(xs: list[BriefItem]):

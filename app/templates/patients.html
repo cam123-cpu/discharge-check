@@ -27,6 +27,15 @@
   {% endfor %}
   </tbody>
 </table>
+{% if page > 1 or has_next %}
+<nav class="pager" aria-label="Pages">
+  {% if page > 1 %}<a href="/patients?page={{ page - 1 }}">Previous</a>{% endif %}
+  <span class="muted">Page {{ page }}</span>
+  {% if has_next %}<a href="/patients?page={{ page + 1 }}">Next</a>{% endif %}
+</nav>
+{% endif %}
+{% elif page > 1 %}
+<p>No more discharges. <a href="/patients">Back to the first page</a>.</p>
 {% else %}
 <p>No discharges yet. Add one, then upload its discharge summary, nursing instructions or case management note.</p>
 {% endif %}

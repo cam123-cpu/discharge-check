@@ -11,6 +11,13 @@ from .brief import build_brief
 from .rules import RULES, RULES_VERSION, Doc, Finding, is_post_acute, run_pattern_checks, tally
 
 
+# Higher is worse. The model may add gaps the patterns missed, but it can
+# never improve on what the pattern checker found: on disagreement the worse
+# status wins, so a fail stays a fail even if the model says pass or
+# not_applicable (applicability of post-acute rules is decided in code).
+SEVERITY = {"not_applicable": 0, "pass": 1, "unclear": 2, "fail": 3}
+
+
 def merge(pattern: list[Finding], model: dict[str, Finding]) -> list[Finding]:
     out = []
     for f in pattern:
@@ -18,9 +25,14 @@ def merge(pattern: list[Finding], model: dict[str, Finding]) -> list[Finding]:
         if m is None:
             out.append(f)
             continue
-        if m.status != f.status:
-            m.pattern_status = f.status
-        out.append(m)
+        if SEVERITY[m.status] >= SEVERITY[f.status]:
+            if m.status != f.status:
+                m.pattern_status = f.status
+            out.append(m)
+        else:
+            label = m.status.replace("_", " ")
+            f.note = (f.note + " " if f.note else "") + f"The model review said {label}, but the stricter pattern result is kept."
+            out.append(f)
     return out
 
 

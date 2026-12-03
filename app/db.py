@@ -102,19 +102,40 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 """
 
+# Columns added after the first release. Each is applied once, in order, to
+# databases created before it existed (CREATE TABLE IF NOT EXISTS above never
+# alters an existing table).
+MIGRATIONS = [
+    ("sessions", "last_seen_at", "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT"),
+    ("documents", "deleted_at", "ALTER TABLE documents ADD COLUMN deleted_at TEXT"),
+    ("documents", "deleted_by", "ALTER TABLE documents ADD COLUMN deleted_by INTEGER REFERENCES users(id)"),
+    ("documents", "filename_enc", "ALTER TABLE documents ADD COLUMN filename_enc BLOB"),
+    ("analyses", "stale", "ALTER TABLE analyses ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"),
+]
+
+BUSY_TIMEOUT_MS = 10_000
+
 
 class Database:
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
+            # WAL lets readers run while one writer commits; persistent per file.
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
+            migrate(conn)
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path)
+    def connect(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """immediate=True takes the write lock up front (BEGIN IMMEDIATE), so a
+        read-then-write sequence cannot interleave with another request's."""
+        conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None if immediate else "")
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
             conn.commit()
@@ -131,34 +152,54 @@ class Database:
             "SELECT * FROM patients WHERE id = ? AND org_id = ?", (patient_id, org_id)
         ).fetchone()
 
-    def patients(self, conn: sqlite3.Connection, org_id: int):
+    def patients(self, conn: sqlite3.Connection, org_id: int, limit: int = 50, offset: int = 0):
         return conn.execute(
             """SELECT p.*,
-                      (SELECT a.failed FROM analyses a WHERE a.patient_id = p.id AND a.org_id = p.org_id
+                      (SELECT a.failed FROM analyses a WHERE a.patient_id = p.id AND a.org_id = p.org_id AND a.stale = 0
                         ORDER BY a.id DESC LIMIT 1) AS last_failed,
-                      (SELECT a.unclear FROM analyses a WHERE a.patient_id = p.id AND a.org_id = p.org_id
+                      (SELECT a.unclear FROM analyses a WHERE a.patient_id = p.id AND a.org_id = p.org_id AND a.stale = 0
                         ORDER BY a.id DESC LIMIT 1) AS last_unclear,
-                      (SELECT a.passed FROM analyses a WHERE a.patient_id = p.id AND a.org_id = p.org_id
+                      (SELECT a.passed FROM analyses a WHERE a.patient_id = p.id AND a.org_id = p.org_id AND a.stale = 0
                         ORDER BY a.id DESC LIMIT 1) AS last_passed,
-                      (SELECT COUNT(*) FROM documents d WHERE d.patient_id = p.id AND d.org_id = p.org_id) AS doc_count
-               FROM patients p WHERE p.org_id = ? ORDER BY p.discharge_date DESC, p.id DESC""",
-            (org_id,),
+                      (SELECT COUNT(*) FROM documents d WHERE d.patient_id = p.id AND d.org_id = p.org_id
+                        AND d.deleted_at IS NULL) AS doc_count
+               FROM patients p WHERE p.org_id = ? ORDER BY p.discharge_date DESC, p.id DESC LIMIT ? OFFSET ?""",
+            (org_id, limit, offset),
         ).fetchall()
 
     def documents(self, conn: sqlite3.Connection, org_id: int, patient_id: int):
         return conn.execute(
-            "SELECT * FROM documents WHERE org_id = ? AND patient_id = ? ORDER BY id",
+            "SELECT * FROM documents WHERE org_id = ? AND patient_id = ? AND deleted_at IS NULL ORDER BY id",
             (org_id, patient_id),
         ).fetchall()
 
-    def latest_analysis(self, conn: sqlite3.Connection, org_id: int, patient_id: int):
+    def document(self, conn: sqlite3.Connection, org_id: int, patient_id: int, doc_id: int):
         return conn.execute(
-            "SELECT * FROM analyses WHERE org_id = ? AND patient_id = ? ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM documents WHERE id = ? AND patient_id = ? AND org_id = ? AND deleted_at IS NULL",
+            (doc_id, patient_id, org_id),
+        ).fetchone()
+
+    def latest_analysis(self, conn: sqlite3.Connection, org_id: int, patient_id: int):
+        """The newest result that still matches the record. Uploading or
+        removing a document makes every earlier result stale."""
+        return conn.execute(
+            "SELECT * FROM analyses WHERE org_id = ? AND patient_id = ? AND stale = 0 ORDER BY id DESC LIMIT 1",
             (org_id, patient_id),
         ).fetchone()
+
+    def mark_analyses_stale(self, conn: sqlite3.Connection, org_id: int, patient_id: int):
+        conn.execute("UPDATE analyses SET stale = 1 WHERE org_id = ? AND patient_id = ?", (org_id, patient_id))
 
     def audit(self, conn: sqlite3.Connection, org_id, user_id, action: str, target: str = "", ip: str = ""):
         conn.execute(
             "INSERT INTO audit_log (org_id, user_id, action, target, ip) VALUES (?, ?, ?, ?, ?)",
             (org_id, user_id, action, target, ip),
         )
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in MIGRATIONS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            conn.execute(ddl)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_analyses_latest ON analyses(org_id, patient_id, stale, id)")

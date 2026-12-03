@@ -34,6 +34,7 @@
     <strong>{{ result.tally.fail }}</strong> missing, <strong>{{ result.tally.unclear }}</strong> to review, <strong>{{ result.tally['pass'] }}</strong> complete
     <span class="muted">· checked {{ analysis.created_at }} UTC by {{ 'Claude with quote verification' if result.engine == 'model' else 'pattern rules' }}</span>
   </p>
+  {% if result.message %}<p class="muted small">{{ result.message }}</p>{% endif %}
   {% if not model_on %}<p class="muted small">Pattern rules only. Add an Anthropic API key on the server for model review and richer briefs.</p>{% endif %}
   {% for group, items in groups.items() %}
   <h3 class="group">{{ group }}</h3>
@@ -97,13 +98,15 @@
       <tbody>
       {% for d in docs %}
       <tr>
-        <td><a href="/patients/{{ p.id }}/documents/{{ d.id }}">{{ d.filename }}</a>{% if d.author %}<br><span class="small muted">{{ d.author }}</span>{% endif %}</td>
+        <td><a href="/patients/{{ p.id }}/documents/{{ d.id }}">{{ d.name }}</a>{% if d.author %}<br><span class="small muted">{{ d.author }}</span>{% endif %}</td>
         <td>{{ DOC_KINDS[d.kind] }}</td>
         <td>
+          {% if d.can_delete %}
           <form method="post" action="/patients/{{ p.id }}/documents/{{ d.id }}/delete" class="inline">
             <input type="hidden" name="csrf" value="{{ user.csrf_token }}">
             <button type="submit" class="linkish danger">Remove</button>
           </form>
+          {% endif %}
         </td>
       </tr>
       {% endfor %}
